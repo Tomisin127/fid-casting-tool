@@ -68,7 +68,7 @@ export async function publishCast({
   return { hash }
 }
 
-function formatHubError(json: { error: string; details?: unknown }): string {
+function formatHubError(json: { error: string; details?: unknown; attempts?: unknown }): string {
   if (json.details && typeof json.details === "object") {
     const d = json.details as Record<string, unknown>
     const detail = (d.details as Record<string, unknown>)?.message ?? d.message

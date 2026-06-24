@@ -1,17 +1,59 @@
 import { type NextRequest, NextResponse } from "next/server"
 
 /**
- * Relays a signed Farcaster message to a free public hub.
+ * Relays a signed Farcaster message to a Snapchain hub.
  *
  * The cast is built and signed in the browser with the user's own Ed25519
  * signer (the key registered via KeyGateway), then sent here as protobuf bytes.
- * We forward it to a free Farcaster hub endpoint. No API key required.
+ * We forward those bytes verbatim to a hub's `/v1/submitMessage` endpoint.
  *
- * Free hub endpoints:
- * - https://hostellum.dozzle.io/submit (Snapchain compatible)
- * - https://hub.farcaster.xyz (Official hub)
+ * As of 2026 there is no anonymous, free public write endpoint: Snapchain
+ * hubs require authentication to prevent spam. The reliable free path is
+ * Neynar's free tier (10M credits/month), whose hub accepts the same protobuf
+ * octet-stream we already produce. Set NEYNAR_API_KEY to use it. We still try
+ * a couple of open community hubs first in case they accept the write.
+ *
+ * Note: this uses YOUR own onchain-registered signer — it is NOT a Neynar
+ * managed signer, so no extra signer setup is required.
  */
-const FREE_HUB_ENDPOINT = "https://hostellum.dozzle.io/submit"
+
+type HubTarget = {
+  name: string
+  url: string
+  headers: Record<string, string>
+}
+
+function getHubTargets(): HubTarget[] {
+  const targets: HubTarget[] = [
+    // Open community Snapchain hubs (no auth). These come and go, so they are
+    // attempted first but we always fall back to Neynar below.
+    {
+      name: "snapchain.farcaster.xyz",
+      url: "https://snap.farcaster.xyz:3381/v1/submitMessage",
+      headers: { "Content-Type": "application/octet-stream" },
+    },
+    {
+      name: "pinata-hub",
+      url: "https://hub.pinata.cloud/v1/submitMessage",
+      headers: { "Content-Type": "application/octet-stream" },
+    },
+  ]
+
+  // Neynar free tier — the dependable fallback. Requires NEYNAR_API_KEY.
+  const neynarKey = process.env.NEYNAR_API_KEY
+  if (neynarKey) {
+    targets.push({
+      name: "neynar",
+      url: "https://hub-api.neynar.com/v1/submitMessage",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "x-api-key": neynarKey,
+      },
+    })
+  }
+
+  return targets
+}
 
 export async function POST(req: NextRequest) {
   const body = await req.arrayBuffer()
@@ -19,43 +61,57 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Empty message body." }, { status: 400 })
   }
 
-  try {
-    console.log(`[api/submit-cast] Submitting ${body.byteLength} bytes to ${FREE_HUB_ENDPOINT}`)
+  const payload = Buffer.from(body)
+  const targets = getHubTargets()
+  const attempts: Array<{ hub: string; status?: number; error: string }> = []
 
-    const res = await fetch(FREE_HUB_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-      },
-      body: Buffer.from(body),
-    })
-
-    const text = await res.text()
-    let data: unknown
+  for (const target of targets) {
     try {
-      data = JSON.parse(text)
-    } catch {
-      data = { raw: text }
-    }
+      console.log(`[api/submit-cast] Submitting ${payload.byteLength} bytes to ${target.name} (${target.url})`)
 
-    if (!res.ok) {
-      console.error(`[api/submit-cast] Hub rejected message. Status: ${res.status}`, data)
-      return NextResponse.json(
-        { error: "Hub rejected the message.", status: res.status, details: data },
-        { status: 502 },
-      )
-    }
+      const res = await fetch(target.url, {
+        method: "POST",
+        headers: target.headers,
+        body: payload,
+      })
 
-    console.log(`[api/submit-cast] Cast submitted successfully`)
-    return NextResponse.json({ success: true, result: data })
-  } catch (err) {
-    console.error(`[api/submit-cast] Error:`, err)
-    return NextResponse.json(
-      {
-        error: "Could not reach hub.",
-        details: err instanceof Error ? err.message : String(err),
-      },
-      { status: 502 },
-    )
+      const text = await res.text()
+      let data: unknown
+      try {
+        data = JSON.parse(text)
+      } catch {
+        data = { raw: text }
+      }
+
+      if (res.ok) {
+        console.log(`[api/submit-cast] Cast submitted successfully via ${target.name}`)
+        return NextResponse.json({ success: true, hub: target.name, result: data })
+      }
+
+      // 4xx means the message itself was rejected (e.g. bad signer, dup) — no
+      // point trying other hubs, surface the reason immediately.
+      if (res.status >= 400 && res.status < 500) {
+        console.error(`[api/submit-cast] ${target.name} rejected message. Status: ${res.status}`, data)
+        return NextResponse.json(
+          { error: "Hub rejected the message.", hub: target.name, status: res.status, details: data },
+          { status: 502 },
+        )
+      }
+
+      console.warn(`[api/submit-cast] ${target.name} unavailable (status ${res.status}), trying next hub.`)
+      attempts.push({ hub: target.name, status: res.status, error: text.slice(0, 200) })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      console.warn(`[api/submit-cast] Could not reach ${target.name}: ${message}. Trying next hub.`)
+      attempts.push({ hub: target.name, error: message })
+    }
   }
+
+  const usedNeynar = targets.some((t) => t.name === "neynar")
+  const error = usedNeynar
+    ? "Could not reach any Farcaster hub."
+    : "No working hub available. Add a NEYNAR_API_KEY (free tier) to enable reliable casting."
+
+  console.error(`[api/submit-cast] All hubs failed.`, attempts)
+  return NextResponse.json({ error, attempts }, { status: 502 })
 }
